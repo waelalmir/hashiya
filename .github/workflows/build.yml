@@ -1,24 +1,36 @@
 name: Build APK
+
 on:
   push:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      ocr:
+        description: 'Also build the experimental offline-OCR APK'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: hashiya-build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   app:
-    name: بناء حاشية (النسخة الكاملة مع OCR أوفلاين)
+    name: Android APK
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
-      - name: تطبيق update.zip بذكاء (سواء بالجذر أو داخل مجلد فرعي)
+
+      - name: Apply update.zip (root or single subfolder)
+        shell: bash
         run: |
           if [ -f update.zip ]; then
             rm -rf /tmp/upd_unpack
             mkdir -p /tmp/upd_unpack
-            unzip -o -q update.zip -d /tmp/upd_unpack || true
+            unzip -o -q update.zip -d /tmp/upd_unpack
             SRC=/tmp/upd_unpack
             SUBDIRS=$(find /tmp/upd_unpack -mindepth 1 -maxdepth 1 -type d)
             SUBFILES=$(find /tmp/upd_unpack -mindepth 1 -maxdepth 1 -type f)
@@ -27,65 +39,153 @@ jobs:
             fi
             rm -rf "$SRC/.github" "$SRC/update.zip"
             cp -rf "$SRC"/. .
-            echo "تم تطبيق update.zip بنجاح من $SRC"
+            echo "Applied update.zip from $SRC"
           fi
-      - name: حذف ملفات قديمة لم تعد مستخدمة
-        run: |
-          rm -rf lib/transcribe lib/config.dart lib/model_manager.dart patch_android.py
+
+      - name: Remove legacy unused files
+        run: rm -rf lib/transcribe lib/config.dart lib/model_manager.dart patch_android.py
+
       - uses: actions/setup-java@v5
-        with: { distribution: temurin, java-version: '17' }
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - uses: subosito/flutter-action@v2
-        with: { flutter-version: '3.35.3', channel: stable, cache: true }
-      - name: إنشاء مجلد android إذا ناقص
+        with:
+          flutter-version: '3.35.3'
+          channel: stable
+          cache: true
+
+      - name: Create android folder if missing
         run: |
           if [ ! -d android ]; then
             flutter create --platforms=android --project-name hashiya --org com.hashiya .
           fi
-      - name: تعديلات أندرويد (صلاحيات، إشعارات، ودجتات)
+
+      - name: Apply Android native patches
         run: python3 tools/patch_android.py
-      - name: مفتاح توقيع ثابت (يسمح بالتحديث فوق النسخة القديمة بدون حذف البيانات)
+
+      - name: Use the stable project signing key
         run: |
           if [ ! -f tools/debug.keystore ]; then
-            echo "خطأ: tools/debug.keystore غير موجود."
+            echo "Missing tools/debug.keystore: refusing to produce an APK that cannot update the previous install."
             exit 1
           fi
           mkdir -p ~/.android
           cp tools/debug.keystore ~/.android/debug.keystore
-      - name: خط ستيكرات الورق والقوالب (Playpen Sans Arabic) من Google Fonts
-        run: |
-          curl -fsSL -o /tmp/pp.ttf "https://github.com/google/fonts/raw/main/ofl/playpensansarabic/PlaypenSansArabic%5Bwght%5D.ttf" && cp /tmp/pp.ttf assets/fonts/PlaypenSansArabic.ttf && echo "تم تنزيل الخط" || echo "تعذر تنزيل الخط - يُستخدم الخط المرفق"
-      - name: تفعيل محرك OCR أوفلاين (Tesseract) وتنزيل بيانات اللغة العربية
-        run: |
-          cp lib/ocr/ocr_tesseract.dart.txt lib/ocr/ocr_engine.dart
-          mkdir -p assets/tessdata
-          curl -fsSL -o assets/tessdata/ara.traineddata "https://github.com/tesseract-ocr/tessdata_fast/raw/main/ara.traineddata"
-          rm -f pubspec.lock
-          flutter pub add flutter_tesseract_ocr
-          flutter pub get
-      - name: توليد أيقونة تطبيق حاشية (بدل شعار Flutter)
+
+      - name: Resolve locked dependencies (includes the real Playpen Sans Arabic font and sticker packs)
+        run: flutter pub get
+
+      - name: Generate launcher icon
         run: dart run flutter_launcher_icons
-      - name: بناء APK (النسخة الكاملة)
-        run: flutter build apk --release --no-tree-shake-icons --android-skip-build-dependency-validation --build-number=${{ github.run_number }} --dart-define=BUILD_ID=${{ github.run_number }}-$(git rev-parse --short HEAD)
-      - name: بصمة توقيع التطبيق (لازم تكون نفسها بكل نسخة)
+        continue-on-error: true
+
+      - name: Build release APK
+        run: >-
+          flutter build apk --release --no-tree-shake-icons
+          --android-skip-build-dependency-validation
+          --build-number=${{ github.run_number }}
+          --dart-define=BUILD_ID=${{ github.run_number }}-$(git rev-parse --short HEAD)
+
+      - name: Verify APK signature
         run: |
           AS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner"
-          "$AS" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | grep -i "SHA-256" || true
-      - name: تجهيز اسم ملف APK
+          "$AS" verify --print-certs build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Name the APK
         id: ver
         run: |
           VER=$(grep -E '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f1)
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           cp build/app/outputs/flutter-apk/app-release.apk "hashiya-v${VER}-b${{ github.run_number }}.apk"
+          sha256sum "hashiya-v${VER}-b${{ github.run_number }}.apk" > "hashiya-v${VER}-b${{ github.run_number }}.apk.sha256"
+
       - uses: actions/upload-artifact@v4
         with:
           name: hashiya-app
-          path: build/app/outputs/flutter-apk/app-release.apk
-      - name: نشر النسخة الكاملة في GitHub Releases
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            hashiya-v${{ steps.ver.outputs.version }}-b${{ github.run_number }}.apk.sha256
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}-b${{ github.run_number }}
           name: حاشية v${{ steps.ver.outputs.version }} (بناء ${{ github.run_number }})
           body: |
-            إصدار تلقائي للنسخة الكاملة من تطبيق حاشية (تشمل محرك OCR أوفلاين للغة العربية) — حمّل ملف الـ APK مباشرة وثبّته فوق النسخة السابقة بدون حذف البيانات.
-          files: hashiya-v${{ steps.ver.outputs.version }}-b${{ github.run_number }}.apk
+            إصدار تلقائي لتطبيق حاشية — حمّل ملف APK من الأسفل وثبّته فوق النسخة السابقة.
+            يتضمن 129 ستيكراً جديداً بخمس حزم، قارئ كتابين معاً، وتحسينات في السرعة وحفظ البيانات.
+          files: |
+            hashiya-v${{ steps.ver.outputs.version }}-b${{ github.run_number }}.apk
+            hashiya-v${{ steps.ver.outputs.version }}-b${{ github.run_number }}.apk.sha256
           make_latest: true
+
+  ocr:
+    name: Experimental offline-OCR APK
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.ocr }}
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Apply update.zip (root or single subfolder)
+        shell: bash
+        run: |
+          if [ -f update.zip ]; then
+            rm -rf /tmp/upd_unpack
+            mkdir -p /tmp/upd_unpack
+            unzip -o -q update.zip -d /tmp/upd_unpack
+            SRC=/tmp/upd_unpack
+            SUBDIRS=$(find /tmp/upd_unpack -mindepth 1 -maxdepth 1 -type d)
+            SUBFILES=$(find /tmp/upd_unpack -mindepth 1 -maxdepth 1 -type f)
+            if [ -z "$SUBFILES" ] && [ "$(echo "$SUBDIRS" | wc -l)" -eq 1 ] && [ -f "$SUBDIRS/pubspec.yaml" ]; then
+              SRC="$SUBDIRS"
+            fi
+            rm -rf "$SRC/.github" "$SRC/update.zip"
+            cp -rf "$SRC"/. .
+          fi
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.35.3'
+          channel: stable
+          cache: true
+
+      - name: Create android folder if missing
+        run: |
+          if [ ! -d android ]; then
+            flutter create --platforms=android --project-name hashiya --org com.hashiya .
+          fi
+
+      - name: Apply Android native patches
+        run: python3 tools/patch_android.py
+
+      - name: Use the stable project signing key
+        run: |
+          mkdir -p ~/.android
+          cp tools/debug.keystore ~/.android/debug.keystore
+
+      - name: Enable Tesseract engine and Arabic data
+        run: |
+          cp lib/ocr/ocr_tesseract.dart.txt lib/ocr/ocr_engine.dart
+          curl -fsSL -o assets/tessdata/ara.traineddata "https://github.com/tesseract-ocr/tessdata_fast/raw/main/ara.traineddata"
+          flutter pub add flutter_tesseract_ocr
+          flutter pub get
+
+      - name: Build OCR release APK (experimental)
+        run: >-
+          flutter build apk --release --no-tree-shake-icons
+          --android-skip-build-dependency-validation
+          --build-number=${{ github.run_number }}
+          --dart-define=BUILD_ID=${{ github.run_number }}-ocr
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hashiya-full-ocr
+          path: build/app/outputs/flutter-apk/app-release.apk
